@@ -106,6 +106,17 @@ public final class HouseAdViewController: UIViewController {
     private var isWaitingForReturn = false
     private var hasReportedClick = false
 
+    /// 사용자가 광고 영역을 마지막으로 탭한 시각. 탭 없이 일어나는 이동(소재의 자동 리다이렉트,
+    /// 최초 로드 등)을 클릭으로 오인해 외부 브라우저를 여는 것을 막는 데 쓴다.
+    private var lastTapTime: Date?
+    private var tapFallbackTask: Task<Void, Never>?
+    private var isFinished = false
+
+    /// 탭 이후 이 시간(초) 안의 이동만 사용자 클릭으로 본다.
+    private static let tapValidWindow: TimeInterval = 3
+    /// 탭 후 이 시간(초) 안에 클릭 이동 URL 을 얻지 못하면 방문 없이 보상을 지급한다(`.visitDuration` 모드).
+    private static let tapFallbackDelay: TimeInterval = 1
+
     private var dialogTitle = "즉시 보상 당첨!"
 
     // MARK: - UI
@@ -136,6 +147,7 @@ public final class HouseAdViewController: UIViewController {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
+        tapFallbackTask?.cancel()
         adWebView?.stopLoading()
         adWebView?.navigationDelegate = nil
         adWebView?.uiDelegate = nil
@@ -299,17 +311,54 @@ public final class HouseAdViewController: UIViewController {
         wv.scrollView.bounces = false
         wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
             + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+        // 사용자 탭 감지. 웹뷰 자체 제스처와 동시에 인식되도록 하고 터치는 그대로 전달한다.
+        let tap = UITapGestureRecognizer(target: self, action: #selector(adAreaTapped))
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        wv.addGestureRecognizer(tap)
         return wv
+    }
+
+    @objc private func adAreaTapped() {
+        guard !isFinished else { return }
+        lastTapTime = Date()
+
+        // 탭했는데 소재에서 랜딩 URL 이 나오지 않는 경우(iframe 내부 이동, 링크 없는 소재 등) 대비
+        tapFallbackTask?.cancel()
+        let delay = Self.tapFallbackDelay
+        tapFallbackTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.handleTapWithoutLandingUrl() }
+        }
+    }
+
+    private func handleTapWithoutLandingUrl() {
+        guard !isFinished, !isWaitingForReturn, presentedViewController == nil else { return }
+
+        // 랜딩 URL 을 얻지 못함 → 방문을 요구할 수 없으므로 보상 지급
+        if rewardTrigger == .visitDuration {
+            finish(rewarded: true)
+        }
+    }
+
+    /// 방금 사용자가 광고 영역을 탭했는지 여부.
+    private func isRecentUserTap() -> Bool {
+        guard let lastTapTime else { return false }
+        return Date().timeIntervalSince(lastTapTime) <= Self.tapValidWindow
     }
 
     private func loadAdContent() {
         switch data.type {
         case .html:
             // 소재가 보낸 HTML 원문을 그대로 렌더링한다.
-            // 상대 경로 해석을 위해 baseURL 을 지정한다.
+            // baseURL 은 지정하지 않는다(about:blank). 지정하면 최초 로드가 해당 주소로의
+            // 메인 프레임 이동으로 보고되어 외부 이동 판정에 걸린다.
+            // 따라서 소재 안의 리소스·링크는 절대 경로(https://...)여야 한다.
             adWebView.loadHTMLString(
                 Self.wrapHtmlCreative(data.htmlString),
-                baseURL: URL(string: "https://nextpaper.co.kr")
+                baseURL: nil
             )
         case .youtube:
             // YouTube embed 는 WebView 내 재생이 차단되므로
@@ -402,12 +451,19 @@ public final class HouseAdViewController: UIViewController {
     // MARK: - 외부 이동 & 체류 시간
 
     private func openExternalUrl(_ urlString: String) {
-        guard !hasReportedClick else { return }       // 중복 클릭 방지
+        guard !hasReportedClick, !isFinished else { return }   // 중복 클릭 방지
 
-        var s = unwrapAdClickUrl(urlString)
-        guard !s.isEmpty else { return }
-        if !s.hasPrefix("http://") && !s.hasPrefix("https://") { s = "https://\(s)" }
-        guard let url = URL(string: s) else { return }
+        // 랜딩 URL 을 확보했으므로 탭 대체 처리는 취소
+        tapFallbackTask?.cancel()
+        tapFallbackTask = nil
+
+        var s = unwrapAdClickUrl(urlString).trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("//") { s = "https:\(s)" }
+        if !s.isEmpty, !s.contains("://") { s = "https://\(s)" }
+        guard !s.isEmpty, let url = URL(string: s) else {
+            rewardBecauseLandingUnavailable()
+            return
+        }
 
         hasReportedClick   = true
         clickTime          = Date()
@@ -415,10 +471,11 @@ public final class HouseAdViewController: UIViewController {
 
         UIApplication.shared.open(url) { [weak self] success in
             guard let self, !success else { return }
-            // 열 수 있는 앱/브라우저가 없으면 클릭 상태를 되돌린다
+            // 열 수 없는 URL 이면 클릭 상태를 되돌리고, 방문을 요구할 수 없으므로 보상 지급
             self.hasReportedClick   = false
             self.isWaitingForReturn = false
             self.clickTime          = nil
+            self.rewardBecauseLandingUnavailable()
         }
 
         // 3초 후 재클릭 허용
@@ -426,6 +483,12 @@ public final class HouseAdViewController: UIViewController {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             await MainActor.run { self?.hasReportedClick = false }
         }
+    }
+
+    /// 클릭은 했지만 랜딩 URL 이 없거나 열 수 없는 경우. `.visitDuration` 모드에서는 보상을 지급한다.
+    private func rewardBecauseLandingUnavailable() {
+        guard rewardTrigger == .visitDuration else { return }
+        finish(rewarded: true)
     }
 
     /**
@@ -485,6 +548,10 @@ public final class HouseAdViewController: UIViewController {
     }
 
     private func finish(rewarded: Bool) {
+        guard !isFinished else { return }
+        isFinished = true
+        tapFallbackTask?.cancel()
+        tapFallbackTask = nil
         adWebView?.stopLoading()
         dismiss(animated: true) { [weak self] in
             guard let self else { return }
@@ -520,9 +587,13 @@ extension HouseAdViewController: WKNavigationDelegate {
             decisionHandler(.allow); return
         }
 
-        // ④ 나머지 메인 프레임 이동 / 새 창 요청 → 외부 브라우저로
-        //    doubleclick 추적 URL 도 여기서 unwrap 되어 열린다
-        openExternalUrl(url)
+        // ④ 나머지 메인 프레임 이동 / 새 창 요청
+        //    사용자가 직접 누른 경우에만 외부 브라우저로 보낸다.
+        //    (doubleclick 추적 URL 도 여기서 unwrap 되어 열린다)
+        //    탭 없이 일어난 이동(소재의 자동 리다이렉트 등)은 열지 않고 막는다.
+        if navigationAction.navigationType == .linkActivated || isRecentUserTap() {
+            openExternalUrl(url)
+        }
         decisionHandler(.cancel)
     }
 }
@@ -536,9 +607,21 @@ extension HouseAdViewController: WKUIDelegate {
                         createWebViewWith configuration: WKWebViewConfiguration,
                         for navigationAction: WKNavigationAction,
                         windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url?.absoluteString, !url.isEmpty {
+        if let url = navigationAction.request.url?.absoluteString, !url.isEmpty,
+           navigationAction.navigationType == .linkActivated || isRecentUserTap() {
             openExternalUrl(url)
         }
         return nil
+    }
+}
+
+// MARK: - UIGestureRecognizerDelegate
+
+extension HouseAdViewController: UIGestureRecognizerDelegate {
+
+    /// 웹뷰 내부 제스처(링크 탭, 스크롤 등)를 막지 않도록 동시 인식을 허용한다.
+    public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                                  shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
     }
 }
