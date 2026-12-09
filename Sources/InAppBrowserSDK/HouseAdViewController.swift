@@ -86,6 +86,53 @@ public final class HouseAdViewController: UIViewController {
         }
     }
 
+    // MARK: - 문구
+
+    /**
+     팝업에 표시되는 문구. 값을 바꿔 앱에 맞는 문구로 표시할 수 있다.
+
+     `{seconds}` 는 초 단위 숫자로 치환된다.
+
+     ```swift
+     var texts = HouseAdViewController.Texts()
+     texts.giveUpButton = "다음에 받기"
+     texts.visitDuration = "{seconds}초 둘러보고 포인트 받기"
+     HouseAdManager.shared.texts = texts      // HouseAdManager 로 띄우는 경우
+     vc.texts = texts                         // 직접 띄우는 경우 (present 전에 설정)
+     ```
+     */
+    public struct Texts {
+        /// 상단 타이틀. 소재가 `title` 을 보내거나 `setTitleText` 를 호출하면 그 값이 우선한다.
+        public var title = "즉시 보상 당첨!"
+        /// 방문 안내 첫 줄 (HTML 소재)
+        public var visitGuide = "배너 클릭하고 새창에서"
+        /// 방문 안내 첫 줄 (YouTube 소재)
+        public var visitGuideYouTube = "영상 클릭하고 YouTube에서"
+        /// 방문 안내 둘째 줄. `{seconds}` = 필요한 체류 시간
+        public var visitDuration = "{seconds}초 이상 머물고 보상받기"
+        /// 체류 시간이 모자란 채 복귀했을 때 둘째 줄. `{seconds}` = 남은 체류 시간
+        public var visitDurationRemaining = "{seconds}초 더 머물고 보상받기"
+        /// 보상 포기 버튼
+        public var giveUpButton = "보상 포기하기"
+        /// 닫기 버튼 (`.closeButton` 모드)
+        public var closeButton = "닫기"
+        /// 보상 포기 확인 창
+        public var giveUpAlertTitle = "보상 포기"
+        public var giveUpAlertMessage = "보상을 받을 수 없습니다.\n포기하시겠습니까?"
+        public var giveUpAlertContinue = "계속하기"
+        public var giveUpAlertConfirm = "포기하기"
+        /// 체류 시간 부족 안내 창. `{seconds}` = 남은 체류 시간
+        public var visitTooShortAlertTitle = "안내"
+        public var visitTooShortAlertMessage = "아직 {seconds}초 더 머물러야 합니다.\n배너를 다시 클릭해 주세요."
+        public var visitTooShortAlertConfirm = "확인"
+
+        public init() {}
+
+        fileprivate static func fill(_ template: String, seconds: Int) -> String {
+            template.replacingOccurrences(of: "{seconds}", with: String(seconds))
+        }
+    }
+
     // MARK: - 색상
 
     private enum C {
@@ -117,7 +164,26 @@ public final class HouseAdViewController: UIViewController {
     /// 탭 후 이 시간(초) 안에 클릭 이동 URL 을 얻지 못하면 방문 없이 보상을 지급한다(`.visitDuration` 모드).
     private static let tapFallbackDelay: TimeInterval = 1
 
-    private var dialogTitle = "즉시 보상 당첨!"
+    /// `setTitleText` 또는 소재가 지정한 타이틀. 없으면 `texts.title` 을 쓴다.
+    private var customTitle: String?
+
+    /// 팝업 문구. `present` 전에 설정한다.
+    public var texts = Texts()
+
+    /**
+     체류 시간을 채우지 못하고 앱으로 돌아왔을 때 SDK 가 안내 창을 띄울지 여부. 기본값 true.
+
+     false 로 두면 SDK 는 아무 창도 띄우지 않고 `onVisitTooShort` 만 호출한다.
+     */
+    public var showsVisitTooShortAlert = true
+
+    /**
+     체류 시간을 채우지 못하고 앱으로 돌아왔을 때 호출된다. 인자는 남은 체류 시간(초).
+
+     `showsVisitTooShortAlert` 값과 관계없이 항상 호출된다.
+     팝업은 계속 떠 있으며, 사용자가 배너를 다시 눌러 남은 시간을 채우면 보상이 지급된다.
+     */
+    public var onVisitTooShort: ((Int) -> Void)?
 
     // MARK: - UI
 
@@ -156,7 +222,7 @@ public final class HouseAdViewController: UIViewController {
     /// 상단 타이틀 변경. `present` 전후 모두 호출 가능.
     @discardableResult
     public func setTitleText(_ text: String) -> Self {
-        dialogTitle = text
+        customTitle = text
         titleLabel?.text = text
         return self
     }
@@ -199,7 +265,7 @@ public final class HouseAdViewController: UIViewController {
 
         // 타이틀
         titleLabel = UILabel()
-        titleLabel.text = dialogTitle
+        titleLabel.text = customTitle ?? texts.title
         titleLabel.font = .boldSystemFont(ofSize: 18)
         titleLabel.textColor = .black
         titleLabel.textAlignment = .center
@@ -227,7 +293,7 @@ public final class HouseAdViewController: UIViewController {
 
     private func makeCloseButtonArea() -> UIView {
         let btn = UIButton(type: .system)
-        btn.setTitle("닫기", for: .normal)
+        btn.setTitle(texts.closeButton, for: .normal)
         btn.titleLabel?.font = .boldSystemFont(ofSize: 16)
         btn.setTitleColor(.white, for: .normal)
         btn.backgroundColor = C.accent
@@ -239,7 +305,7 @@ public final class HouseAdViewController: UIViewController {
     }
 
     private func makeVisitInfoArea() -> UIView {
-        let verb = (data.type == .youtube) ? "영상 클릭하고 YouTube에서" : "배너 클릭하고 새창에서"
+        let verb = (data.type == .youtube) ? texts.visitGuideYouTube : texts.visitGuide
         let secs = max(1, Int(remainingTime))
 
         let line1 = UILabel()
@@ -249,7 +315,7 @@ public final class HouseAdViewController: UIViewController {
         line1.textAlignment = .center
 
         let line2 = UILabel()
-        line2.text = "\(secs)초 이상 머물고 보상받기"
+        line2.text = Texts.fill(texts.visitDuration, seconds: secs)
         line2.font = .systemFont(ofSize: 13)
         line2.textColor = C.accent.withAlphaComponent(0.9)
         line2.textAlignment = .center
@@ -264,7 +330,7 @@ public final class HouseAdViewController: UIViewController {
 
     private func makeGiveUpButton() -> UIView {
         let btn = UIButton(type: .system)
-        btn.setTitle("보상 포기하기", for: .normal)
+        btn.setTitle(texts.giveUpButton, for: .normal)
         btn.titleLabel?.font = .systemFont(ofSize: 14)
         btn.setTitleColor(C.dismiss, for: .normal)
         btn.translatesAutoresizingMaskIntoConstraints = false
@@ -513,8 +579,9 @@ public final class HouseAdViewController: UIViewController {
             finish(rewarded: true)
         } else {
             let secs = max(1, Int(ceil(remainingTime)))
-            remainingLabel?.text = "\(secs)초 더 머물고 보상받기"
-            showVisitTooShortAlert(remainingSec: secs)
+            remainingLabel?.text = Texts.fill(texts.visitDurationRemaining, seconds: secs)
+            if showsVisitTooShortAlert { showVisitTooShortAlert(remainingSec: secs) }
+            onVisitTooShort?(secs)
         }
     }
 
@@ -526,12 +593,12 @@ public final class HouseAdViewController: UIViewController {
 
     @objc private func giveUpTapped() {
         let alert = UIAlertController(
-            title: "보상 포기",
-            message: "보상을 받을 수 없습니다.\n포기하시겠습니까?",
+            title: texts.giveUpAlertTitle,
+            message: texts.giveUpAlertMessage,
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "계속하기", style: .cancel))
-        alert.addAction(UIAlertAction(title: "포기하기", style: .destructive) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: texts.giveUpAlertContinue, style: .cancel))
+        alert.addAction(UIAlertAction(title: texts.giveUpAlertConfirm, style: .destructive) { [weak self] _ in
             self?.finish(rewarded: false)
         })
         present(alert, animated: true)
@@ -539,11 +606,11 @@ public final class HouseAdViewController: UIViewController {
 
     private func showVisitTooShortAlert(remainingSec: Int) {
         let alert = UIAlertController(
-            title: "안내",
-            message: "아직 \(remainingSec)초 더 머물러야 합니다.\n배너를 다시 클릭해 주세요.",
+            title: texts.visitTooShortAlertTitle,
+            message: Texts.fill(texts.visitTooShortAlertMessage, seconds: remainingSec),
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "확인", style: .default))
+        alert.addAction(UIAlertAction(title: texts.visitTooShortAlertConfirm, style: .default))
         present(alert, animated: true)
     }
 

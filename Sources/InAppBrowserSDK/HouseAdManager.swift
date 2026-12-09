@@ -38,6 +38,9 @@ public final class HouseAdManager: NSObject {
         func onRewardGranted()
         func onDismiss()
         func onFailed(error: String)
+        /// 체류 시간을 채우지 못하고 앱으로 돌아왔을 때. 구현하지 않아도 된다.
+        /// `showsVisitTooShortAlert` 값과 관계없이 항상 호출된다.
+        func onVisitTooShort(remainingSeconds: Int)
     }
 
     // MARK: - Singleton
@@ -47,6 +50,13 @@ public final class HouseAdManager: NSObject {
 
     /// 소재 렌더링 타임아웃(초). 이 시간 안에 postMessage 가 없으면 실패 처리한다.
     public var loadTimeout: TimeInterval = 10
+
+    /// 팝업 문구. `showHouseAd` / `present` 로 띄우는 팝업에 적용된다.
+    public var texts = HouseAdViewController.Texts()
+
+    /// 체류 시간 부족 안내 창을 SDK 가 띄울지 여부. 기본값 true.
+    /// false 면 창 없이 `onVisitTooShort` 콜백만 호출된다.
+    public var showsVisitTooShortAlert = true
 
     private var initialized = false
     private var dataWebView: WKWebView?
@@ -159,7 +169,8 @@ public final class HouseAdManager: NSObject {
         adType: String,
         content: String,
         onRewardGranted: @escaping () -> Void,
-        onDismiss: @escaping () -> Void
+        onDismiss: @escaping () -> Void,
+        onVisitTooShort: ((Int) -> Void)? = nil
     ) -> Bool {
         guard let json = try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any] else {
             return false
@@ -191,6 +202,10 @@ public final class HouseAdManager: NSObject {
                 onDismiss()
             }
         )
+
+        vc.texts = texts
+        vc.showsVisitTooShortAlert = showsVisitTooShortAlert
+        vc.onVisitTooShort = onVisitTooShort
 
         if let title = json["title"] as? String, !title.isEmpty {
             vc.setTitleText(title)
@@ -287,6 +302,12 @@ public final class HouseAdManager: NSObject {
     }
 }
 
+// MARK: - 선택 구현 콜백 기본값
+
+public extension HouseAdManager.HouseAdShowListener {
+    func onVisitTooShort(remainingSeconds: Int) {}
+}
+
 // MARK: - WKScriptMessageHandler
 
 extension HouseAdManager: WKScriptMessageHandler {
@@ -354,7 +375,8 @@ private final class ShowBridge: HouseAdManager.HouseAdDataListener {
             adType: adType,
             content: content,
             onRewardGranted: { [weak self] in self?.listener?.onRewardGranted() },
-            onDismiss:       { [weak self] in self?.listener?.onDismiss() }
+            onDismiss:       { [weak self] in self?.listener?.onDismiss() },
+            onVisitTooShort: { [weak self] secs in self?.listener?.onVisitTooShort(remainingSeconds: secs) }
         )
         if !ok { listener?.onFailed(error: "unsupported creative (adType=\(adType))") }
     }
